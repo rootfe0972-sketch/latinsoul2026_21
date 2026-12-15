@@ -340,12 +340,63 @@ function meetsEligible(el, birth) {
 }
 
 /**
+ * 금액을 낸다.
+ *
+ * 패키지와 함께 쓸 수 없는 할인(재수강)을 회원이 켜 두고 패키지도 성립하면,
+ * 「패키지로 간 총액」과 「재수강으로 간 총액」을 각각 끝까지 계산해 싼 쪽을 쓴다.
+ * 깎아주는 금액만 견주면 사전할인처럼 뒤따라 붙는 할인 때문에 총액이 뒤집힐 수 있다.
+ * 두 할인이 함께 붙는 일은 없다. 언제나 둘 중 하나만 적용된다.
+ *
  * @param cfg      설정
  * @param picks    선택한 과목 key 배열
  * @param manualIds 회원이 켠 할인 id 배열
  * @param birth    생년월일 8자리 (자격조건 판정용, 없으면 '')
  */
 function calcQuote(cfg, picks, manualIds, birth, perClass) {
+  var 그대로 = calcOnce(cfg, picks, manualIds, birth, perClass);
+  if (!그대로.ok) return 그대로;
+
+  var manual = {};
+  (manualIds || []).forEach(function (id) { manual[str(id).trim()] = true; });
+  var pc = perClass || {};
+
+  /* 패키지와 못 겹치는 할인 중, 회원이 실제로 켠 것 */
+  var 맞수 = (cfg.discounts || []).filter(function (d) {
+    var 배타 = (d.exclusive || []).some(function (ex) {
+      return ex.id === PKG_ID && ex.scope !== '과목';
+    });
+    if (!배타) return false;
+    return !!manual[d.id] || !!(pc[d.id] && pc[d.id].length);
+  }).map(function (d) { return d.id; });
+  if (!맞수.length) return 그대로;
+
+  /* 패키지가 성립하는가 */
+  var 고른것 = {};
+  그대로.items.forEach(function (i) { 고른것[i.key] = true; });
+  var 패키지됨 = (cfg.packages || []).some(function (p) {
+    return p.need.every(function (k) { return 고른것[k]; });
+  });
+  if (!패키지됨) return 그대로;
+
+  /* 길 ① 패키지로 간다 — 맞수를 끈다 */
+  var m1 = (manualIds || []).filter(function (id) { return 맞수.indexOf(str(id).trim()) < 0; });
+  var p1 = {};
+  for (var k in pc) if (맞수.indexOf(k) < 0) p1[k] = pc[k];
+  var 길1 = calcOnce(cfg, picks, m1, birth, p1);
+
+  /* 길 ② 맞수로 간다 — 패키지를 뺀다 */
+  var cfg2 = {};
+  for (var x in cfg) cfg2[x] = cfg[x];
+  cfg2.packages = [];
+  var 길2 = calcOnce(cfg2, picks, manualIds, birth, perClass);
+
+  if (길1.ok && 길2.ok) return (길2.total < 길1.total) ? 길2 : 길1;
+  if (길1.ok) return 길1;
+  if (길2.ok) return 길2;
+  return 그대로;
+}
+
+function calcOnce(cfg, picks, manualIds, birth, perClass) {
   var byKey = {};
   cfg.classes.forEach(function (c) { byKey[c.key] = c; });
 
@@ -486,10 +537,12 @@ function calcQuote(cfg, picks, manualIds, birth, perClass) {
       var other = byId[ex.id];
       if (!other) return;
       var loser;
-      if (other.id === PKG_ID) loser = x.id;
-      else if (x.id === PKG_ID) loser = other.id;
-      else if (other.amount > x.amount) loser = x.id;
+      // 둘 중 깎아주는 금액이 큰 쪽을 남긴다 — 회원에게 유리한 쪽이 자동으로 적용된다.
+      if (other.amount > x.amount) loser = x.id;
       else if (other.amount < x.amount) loser = other.id;
+      // 금액이 같으면 패키지를 남긴다. 어차피 같은 값인데 패키지는 증빙이 필요 없어 간편하다.
+      else if (other.id === PKG_ID) loser = x.id;
+      else if (x.id === PKG_ID) loser = other.id;
       else loser = (x.id < other.id) ? other.id : x.id;
       dead[loser] = true;
     });
@@ -807,11 +860,32 @@ function pkgOn(){
     return p.need.every(function(k){return chosen[k];});
   });
 }
-/* 패키지와 함께 쓸 수 없는 할인인가 — 켜봐야 안 붙으니 아예 안 보여준다 */
-function pkgBlocks(d){
-  return pkgOn() && (d.exclusive||[]).some(function(ex){
-    return ex.id===PKG_ID && ex.scope!=='과목';
+/* 패키지와 함께 쓸 수 없는 할인들 (예: 재수강) */
+function pkgRivals(){
+  return CFG.discounts.filter(function(d){
+    return (d.exclusive||[]).some(function(ex){ return ex.id===PKG_ID && ex.scope!=='과목'; });
   });
+}
+/* 회원이 그 할인을 켜 두었는가 */
+function discOn(d){
+  return d.mode==='과목선택정률' ? (S.perClass[d.id]||[]).length>0 : !!S.manual[d.id];
+}
+/* 패키지와 재수강이 맞붙었을 때, 어느 쪽으로 계산했는지 알려준다.
+   둘은 함께 붙지 않고 더 많이 깎아주는 쪽 하나만 적용된다. */
+function pkgNote(q){
+  if(!q.ok || !pkgOn()) return '';
+  var 켠것=pkgRivals().filter(discOn);
+  if(!켠것.length) return '';
+  var 이름=켠것.map(function(d){return esc(d.label);}).join(' · ');
+  if(q.appliedIds.indexOf(PKG_ID)>=0)
+    return '<div class="note">'+이름+'을(를) 쓰는 것보다 <b>패키지 할인</b>이 더 저렴해서 '+
+           '그쪽으로 계산했습니다. 두 할인은 함께 적용되지 않습니다.</div>';
+  var 이긴=켠것.filter(function(d){return q.appliedIds.indexOf(d.id)>=0;});
+  if(이긴.length)
+    return '<div class="note">패키지 할인보다 <b>'+
+           이긴.map(function(d){return esc(d.label);}).join(' · ')+
+           '</b>이(가) 더 저렴해서 그쪽으로 계산했습니다. 두 할인은 함께 적용되지 않습니다.</div>';
+  return '';
 }
 /* 사전신청 기간이 열려 있는가 */
 function preOpen(){
@@ -821,6 +895,7 @@ function preOpen(){
    render() 를 통째로 부르면 입력 중인 칸에서 커서가 튀기 때문. */
 function quoteArea(){
   var q=bq(), h=quoteBox(q);
+  h+=pkgNote(q);
   var autos=CFG.discounts.filter(function(d){return d.auto&&q.ok&&q.appliedIds.indexOf(d.id)>=0;});
   if(autos.length)h+='<div class="note">자동으로 적용된 할인: '+
     autos.map(function(d){return esc(d.label);}).join(', ')+'</div>';
@@ -828,14 +903,21 @@ function quoteArea(){
 }
 function refreshQuote(){
   var el=$('quoteArea'); if(el)el.innerHTML=quoteArea();
-  var dk=$('dock');      if(dk&&S.tab==='apply'&&!S.done&&period()==='open')dk.innerHTML=viewDock();
+  /* 하단 바는 통째로 갈아끼우지 않는다. 그러면 「신청하기」 버튼이 새 것으로 바뀌어
+     클릭 핸들러가 사라진다 — 생년월일만 치고 할인을 안 고른 분은 버튼이 안 먹었다.
+     글자만 바꿔 버튼은 그대로 두고, 혹시 모르니 핸들러도 다시 걸어둔다. */
+  var q=bq();
+  var cnt=document.querySelector('#dock .cnt'), amt=document.querySelector('#dock .amt');
+  if(cnt)cnt.textContent=q.ok?q.items.map(function(c){return dsp(c).split('/')[0];}).join(' · ')
+                            :'수업을 선택해주세요';
+  if(amt)amt.textContent=q.ok?won(q.total):'0원';
+  on('btnApply',doApply);
 }
 function discPicker(ml){
-  var h='', hidden=[];
+  var h='';
   ml.forEach(function(d){
     /* 사전신청 할인은 기간이 끝나면 켜도 안 붙는다 */
     if(d.mode==='과목당사전할인' && !preOpen())return;
-    if(pkgBlocks(d)){ hidden.push(d.label); return; }
     if(d.mode==='과목선택정률'){
       var target=S.picks.map(function(k){
         return CFG.classes.filter(function(x){return x.key===k;})[0];
@@ -863,15 +945,11 @@ function discPicker(ml){
       (d.needProof?'<span class="tag">확인 필요</span>':'')+'</span>'+
       (d.note?'<span class="meta">'+esc(d.note)+'</span>':'')+'</span></label>';
   });
-  if(hidden.length)
-    h+='<div class="note">패키지 할인이 적용되어 <b>'+hidden.map(esc).join(' · ')+
-       '</b> 은(는) 함께 쓸 수 없습니다.</div>';
+  /* 실제로 붙은 할인에만 증빙을 요구한다 — 패키지에 밀려 안 붙은 할인은 빼고.
+     신청 버튼의 검사(checkFields)와 같은 기준이라 화면과 결과가 어긋나지 않는다. */
+  var pq=bq();
   var need=CFG.discounts.some(function(d){
-    /* 화면에서 숨긴 할인 때문에 증빙을 요구하지 않는다 */
-    if(d.mode==='과목당사전할인'&&!preOpen())return false;
-    if(pkgBlocks(d))return false;
-    if(d.mode==='과목선택정률')return d.needProof&&(S.perClass[d.id]||[]).length>0;
-    return d.needProof&&S.manual[d.id];
+    return d.needProof && pq.ok && pq.appliedIds.indexOf(d.id)>=0;
   });
   if(need)h+='<label class="f" for="fProof">확인할 내용<span class="req">*</span>'+
     '<span class="why">운영진이 확인할 수 있게 적어주세요</span></label>'+
